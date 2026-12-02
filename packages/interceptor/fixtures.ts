@@ -7,8 +7,8 @@ import type {
     TestType
 } from "@playwright/test";
 
-import { Interceptor } from "./Interceptor";
-import { WatchTheConsole } from "./WatchTheConsole";
+import { Interceptor, InterceptorConstructorOptions } from "./Interceptor";
+import { WatchTheConsole, WatchTheConsoleConstructorOptions } from "./WatchTheConsole";
 import { WebsocketInterceptor } from "./WebsocketInterceptor";
 
 export interface InterceptorFixtures {
@@ -26,6 +26,27 @@ export interface InterceptorFixtures {
      * An instance of the WebSocket Interceptor, bound to the current page.
      */
     wsInterceptor: WebsocketInterceptor;
+}
+
+/**
+ * Options of the fixtures, set them in `use` of the Playwright config or with `test.use(...)`:
+ *
+ * @example
+ * export default defineConfig<InterceptorFixtureOptions>({
+ *     use: { interceptorOptions: { responseBody: 65536, routing: "onDemand" } }
+ * });
+ */
+export interface InterceptorFixtureOptions {
+    /**
+     * The options of the `interceptor` fixture (the `Interceptor` constructor options). The fixture
+     * sets `titlePath`; `requestTimeout` defaults to `INTERCEPTOR_REQUEST_TIMEOUT`.
+     */
+    interceptorOptions: Omit<InterceptorConstructorOptions, "titlePath">;
+    /**
+     * The options of the `watchTheConsole` fixture (the `WatchTheConsole` constructor options). The
+     * fixture sets `titlePath`.
+     */
+    watchTheConsoleOptions: Omit<WatchTheConsoleConstructorOptions, "titlePath">;
 }
 
 // The `test` object must belong to the SAME `@playwright/test` instance that the runner uses to
@@ -103,10 +124,13 @@ const getRequestTimeout = () => {
  * export const test = extendTest(base);
  */
 export const extendTest = (base: BaseTest) =>
-    base.extend<InterceptorFixtures>({
-        interceptor: async ({ page }, use, testInfo) => {
+    base.extend<InterceptorFixtures & InterceptorFixtureOptions>({
+        interceptorOptions: [{}, { option: true }],
+        watchTheConsoleOptions: [{}, { option: true }],
+        interceptor: async ({ interceptorOptions, page }, use, testInfo) => {
             const interceptor = new Interceptor(page, {
-                requestTimeout: getRequestTimeout(),
+                ...interceptorOptions,
+                requestTimeout: interceptorOptions.requestTimeout ?? getRequestTimeout(),
                 titlePath: testInfo.titlePath
             });
 
@@ -116,8 +140,9 @@ export const extendTest = (base: BaseTest) =>
 
             await interceptor.destroy();
         },
-        watchTheConsole: async ({ page }, use, testInfo) => {
+        watchTheConsole: async ({ page, watchTheConsoleOptions }, use, testInfo) => {
             const watchTheConsole = new WatchTheConsole(page, {
+                ...watchTheConsoleOptions,
                 titlePath: testInfo.titlePath
             });
 

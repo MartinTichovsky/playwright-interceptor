@@ -1,5 +1,6 @@
 import type { PlaywrightTestConfig } from "@playwright/test";
 import * as path from "path";
+import type { InterceptorFixtureOptions } from "playwright-interceptor";
 import { PORT } from "playwright-interceptor-server/src/resources/constants";
 
 const rootDir = path.resolve(__dirname, "../..");
@@ -23,7 +24,7 @@ export interface CreateConfigOptions {
      */
     playwrightVersion?: string;
     /** Optional per-runner config overrides, merged last. */
-    overrides?: PlaywrightTestConfig;
+    overrides?: PlaywrightTestConfig<Partial<InterceptorFixtureOptions>>;
 }
 
 /**
@@ -53,7 +54,7 @@ export const createConfig = ({
     overrides = {},
     playwrightVersion,
     testDir
-}: CreateConfigOptions): PlaywrightTestConfig => {
+}: CreateConfigOptions): PlaywrightTestConfig<Partial<InterceptorFixtureOptions>> => {
     if (playwrightVersion) {
         console.log(`\n▶ Running shared tests with @playwright/test v${playwrightVersion}\n`);
     }
@@ -79,6 +80,11 @@ export const createConfig = ({
             {
                 name: "chromium",
                 use: { ...devices["Desktop Chrome"] }
+            },
+            {
+                // the same suite with the requests watched through the network events only
+                name: "chromium-on-demand",
+                use: { ...devices["Desktop Chrome"], interceptorOptions: { routing: "onDemand" } }
             }
         ],
         webServer: {

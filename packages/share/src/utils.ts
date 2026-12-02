@@ -15,11 +15,12 @@ export type TestArgs = PlaywrightTestArgs & InterceptorFixtures;
 export type ResourceType = "fetch" | "xhr";
 
 /**
- * Build a unique, header-safe test id from the current test's title path. Mirrors the behaviour of
- * `getTestId` in the Cypress test suite (used as the `X-Test-Id` request header value).
+ * Build a unique, header-safe test id from the current test's project and title path. Mirrors the
+ * behaviour of `getTestId` in the Cypress test suite (used as the `X-Test-Id` request header value).
+ * The project name keeps the ids apart when the same test runs in several projects at once.
  */
 export const getTestId = (testInfo: TestInfo) =>
-    testInfo.titlePath
+    [testInfo.project.name, ...testInfo.titlePath]
         .join(" ")
         .replace(/[^a-zA-Z0-9_\-.() ]/gi, "")
         .replace(/( )+/g, " ")

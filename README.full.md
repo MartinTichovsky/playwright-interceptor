@@ -18,6 +18,7 @@ Beyond logging, Playwright Interceptor includes [**Network Report Generation**](
 
 - Everything runs in Node and is exposed through Playwright **fixtures** (`interceptor`, `wsInterceptor`, `watchTheConsole`) and `async` methods.
 - HTTP interception uses `page.route("**/*")` and the `response` / `requestfailed` events. Only `fetch` and `XHR` requests are logged; everything else is passed through.
+- With [`routing: "onDemand"`](#only-log-the-requests-routing-ondemand) the requests are only watched through the `request` / `response` / `requestfailed` events; the route is registered with the first mock, throttle or delay.
 - Non-mocked, non-throttled requests use `route.continue()` (passthrough), which is safe for large responses. Only mocked / throttled requests are re-fulfilled.
 - Requests fired from inside iframes are captured automatically (Playwright routes apply to every frame).
 
@@ -30,6 +31,8 @@ Beyond logging, Playwright Interceptor includes [**Network Report Generation**](
     - [Would you like to wait until a request or requests are done?](#would-you-like-to-wait-until-a-request-or-requests-are-done)
     - [Fixtures](#fixtures)
     - [Configuration](#configuration)
+        - [Only log the requests (`routing: "onDemand"`)](#only-log-the-requests-routing-ondemand)
+        - [Fixture options](#fixture-options)
     - [The Interceptor API](#the-interceptor-api)
         - [callStack](#callstack)
         - [getStats](#getstats)
@@ -48,6 +51,7 @@ Beyond logging, Playwright Interceptor includes [**Network Report Generation**](
         - [writeStatsToLog](#writestatstolog)
         - [destroy](#destroy)
         - [recreate](#recreate)
+        - [routeReady](#routeready)
     - [Interfaces](#interfaces)
         - [CallStack](#callstack-1)
         - [IRequest](#irequest)
@@ -217,12 +221,63 @@ The `Interceptor` (and `WebsocketInterceptor`) constructor accepts:
 interface InterceptorConstructorOptions {
     /** The default timeout (in ms) used by `waitUntilRequestIsDone`. Defaults to 10000. */
     requestTimeout?: number;
+    /**
+     * Which response bodies are stored: `true` (default) every body, `false` none (an empty
+     * string), a number = the maximal size in bytes, a bigger body is replaced by
+     * `[response body of <size> bytes not stored]`.
+     */
+    responseBody?: boolean | number;
+    /** `"always"` (default) or `"onDemand"`, see below. */
+    routing?: "always" | "onDemand";
     /** The test title path (describe blocks + the test name). Used to auto-generate log file names. */
     titlePath?: string[];
 }
 ```
 
-The fixtures set `requestTimeout` (from `INTERCEPTOR_REQUEST_TIMEOUT`) and `titlePath` (from `testInfo.titlePath`) for you.
+The fixtures set `requestTimeout` (from `INTERCEPTOR_REQUEST_TIMEOUT`) and `titlePath` (from `testInfo.titlePath`) for you; the other options come from the [fixture options](#fixture-options).
+
+## Only log the requests (`routing: "onDemand"`)
+
+With the default `routing: "always"`, `start()` registers `page.route("**/*")`. Playwright then holds every request of the page (also scripts, styles and images) until the route handler in Node continues it, and turns the HTTP cache of the page off while a route is registered (Chromium, Firefox). A request answered by a route of your own that was registered later is not logged, because the route of the interceptor never sees it.
+
+With `routing: "onDemand"` the requests are only watched through the Playwright network events. They do not wait for Node, so the interceptor does not slow the page down:
+
+- every `fetch` / `XHR` is logged, also when another route answers it;
+- the HTTP cache stays on;
+- the route is registered with the first `mockResponse`, `throttleRequest` or `delayRequest` and removed by `recreate()` and `destroy()`. Requests the interceptor does not mock, throttle or delay go on to your other routes (`route.fallback()`).
+
+When the request can be sent right after the mock is registered, await [`routeReady()`](#routeready) first:
+
+```ts
+interceptor.mockResponse("**/api/users", { body: [] });
+
+await interceptor.routeReady();
+await page.locator("button").click();
+```
+
+To keep the log small, store the response bodies only up to a size (`responseBody: 65536`) or not at all (`responseBody: false`).
+
+## Fixture options
+
+The options of the `interceptor` and `watchTheConsole` fixtures are Playwright options: set them in `use` of the config, or per file / describe with `test.use(...)`:
+
+```ts
+// playwright.config.ts
+import { defineConfig } from "@playwright/test";
+import type { InterceptorFixtureOptions } from "playwright-interceptor";
+
+export default defineConfig<InterceptorFixtureOptions>({
+    use: {
+        interceptorOptions: { responseBody: 65536, routing: "onDemand" },
+        watchTheConsoleOptions: { serializeArgs: false }
+    }
+});
+```
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `interceptorOptions` | `Omit<InterceptorConstructorOptions, "titlePath">` | The options of the `interceptor` fixture. `requestTimeout` defaults to `INTERCEPTOR_REQUEST_TIMEOUT`. |
+| `watchTheConsoleOptions` | `Omit<WatchTheConsoleConstructorOptions, "titlePath">` | The options of the `watchTheConsole` fixture, see [Watch The Console](#getting-started-1). |
 
 # The Interceptor API
 
@@ -574,6 +629,22 @@ Recreate the interceptor: clear the logged requests and all registered mocks, de
 await interceptor.recreate();
 ```
 
+## routeReady
+
+```ts
+routeReady(): Promise<void>;
+```
+
+Resolve when the route is registered, so the next request goes through it. With `routing: "onDemand"` the route is registered by the first `mockResponse`, `throttleRequest` or `delayRequest`; await this when the request can be sent right after the registration. It rejects when the route cannot be registered (a closed page). With `routing: "always"` it resolves at once, `start()` registered the route.
+
+### Example
+
+```ts
+interceptor.throttleRequest("**/api/users", 5000);
+
+await interceptor.routeReady();
+```
+
 # Interfaces
 
 ### CallStack
@@ -854,6 +925,26 @@ test("no console errors", async ({ page, watchTheConsole }) => {
     expect(watchTheConsole.jsError).toHaveLength(0);
 });
 ```
+
+The constructor (and the `watchTheConsoleOptions` [fixture option](#fixture-options)) accepts:
+
+```ts
+interface WatchTheConsoleConstructorOptions {
+    /**
+     * `true` (default): every argument is read with `JSHandle.jsonValue()` (a call to the browser
+     * for each argument), an object is stored as an object. `false`: the text of the message from
+     * Playwright is the only argument (no call to the browser, an object is a short preview such as
+     * `{a: 1, b: Array(2)}`).
+     */
+    serializeArgs?: boolean;
+    /** The test title path. Used to auto-generate log file names; the fixture sets it. */
+    titlePath?: string[];
+    /** Record only these types (`ConsoleLogType.Error` = the uncaught JavaScript errors), default all. */
+    types?: ConsoleLogType[];
+}
+```
+
+An application that logs a lot is cheaper to watch with `serializeArgs: false`, and with `types` when only some types are needed (for example `[ConsoleLogType.ConsoleError, ConsoleLogType.Error]` for a log of the errors on failure).
 
 # The WatchTheConsole API
 

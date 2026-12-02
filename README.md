@@ -79,6 +79,27 @@ export const test = extendTest(base);
 
 The default timeout used by `waitUntilRequestIsDone` is `10000` ms. Set the `INTERCEPTOR_REQUEST_TIMEOUT` environment variable to change it globally, or override it per call with the `timeout` option.
 
+### Only log the requests
+
+By default the interceptor routes every request of the page (`page.route("**/*")`): each request waits for Node and Playwright turns the HTTP cache off (Chromium, Firefox). When you mostly log and wait, watch the requests through the network events only; the route is added with the first mock, throttle or delay:
+
+```ts
+// playwright.config.ts
+import { defineConfig } from "@playwright/test";
+import type { InterceptorFixtureOptions } from "playwright-interceptor";
+
+export default defineConfig<InterceptorFixtureOptions>({
+    use: {
+        // store response bodies up to 64 KB
+        interceptorOptions: { responseBody: 65536, routing: "onDemand" },
+        // store the message text instead of reading every argument from the browser
+        watchTheConsoleOptions: { serializeArgs: false }
+    }
+});
+```
+
+Await `interceptor.routeReady()` after registering a mock when the request can be sent right away. See [the full documentation](./README.full.md#only-log-the-requests-routing-ondemand).
+
 ## Common Use Cases
 
 ### 1. Wait for a request reliably

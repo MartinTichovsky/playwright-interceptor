@@ -16,8 +16,13 @@ import { getExpect, getTest } from "./fixtures";
 export const test = getTest();
 export const expect = getExpect();
 
-export { extendTest, InterceptorFixtures, registerPlaywright } from "./fixtures";
-export { Interceptor, InterceptorConstructorOptions } from "./Interceptor";
+export {
+    extendTest,
+    InterceptorFixtureOptions,
+    InterceptorFixtures,
+    registerPlaywright
+} from "./fixtures";
+export { Interceptor, InterceptorConstructorOptions, InterceptorRouting } from "./Interceptor";
 export * from "./Interceptor.types";
 export * from "./report";
 export { generateReport } from "./src/generateReport";

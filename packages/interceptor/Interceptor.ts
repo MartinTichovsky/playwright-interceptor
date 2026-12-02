@@ -47,10 +47,30 @@ export interface InterceptorConstructorOptions {
      */
     requestTimeout?: number;
     /**
+     * Which response bodies are stored in the call stack:
+     * - `true` (default): every body
+     * - `false`: none, `response.body` is an empty string
+     * - a number: the maximal size of a stored body in bytes, a bigger body is replaced by
+     *   `[response body of <size> bytes not stored]`
+     */
+    responseBody?: boolean | number;
+    /**
+     * When the requests go through `page.route`:
+     * - `"always"` (default): from `start()` on. Every request of the page (also scripts, styles and
+     *   images) waits until the route handler in Node continues it, and Playwright turns the HTTP
+     *   cache of the page off while a route is registered (Chromium, Firefox).
+     * - `"onDemand"`: the requests are only watched through the Playwright network events. The route
+     *   is registered with the first mock, throttle or delay; await `routeReady()` before sending
+     *   the request when it can be sent right after the registration.
+     */
+    routing?: InterceptorRouting;
+    /**
      * The test title path (describe blocks + the test name). Used to auto-generate log file names.
      */
     titlePath?: string[];
 }
+
+export type InterceptorRouting = "always" | "onDemand";
 
 interface RequestMeta {
     durationStart: number;
@@ -58,6 +78,8 @@ interface RequestMeta {
     statusText?: string;
     throttleDelay?: number;
 }
+
+const bodyNotStored = (size: number) => `[response body of ${size} bytes not stored]`;
 
 const RESOURCE_TYPE_MAP: Record<string, IResourceType | undefined> = {
     fetch: "fetch",
@@ -156,10 +178,22 @@ export class Interceptor {
     private readonly _metaByRequest = new Map<PlaywrightRequest, RequestMeta>();
 
     private readonly _routeHandler: (route: Route, request: PlaywrightRequest) => Promise<void>;
+    private readonly _onDemandRouteHandler: (
+        route: Route,
+        request: PlaywrightRequest
+    ) => Promise<void>;
+    private readonly _requestHandler: (request: PlaywrightRequest) => void;
     private readonly _responseHandler: (response: PlaywrightResponse) => Promise<void>;
     private readonly _requestFailedHandler: (request: PlaywrightRequest) => void;
+    /**
+     * The registration of the route of `routing: "onDemand"`, `undefined` while no route is registered
+     */
+    private _onDemandRoute: Promise<void> | undefined;
 
+    private readonly maxBodySize: number | undefined;
     private readonly page: Page;
+    private readonly readBodies: boolean;
+    private readonly routing: InterceptorRouting;
     private readonly startTime: number;
     private readonly requestTimeout: number;
     private titlePath: string[];
@@ -169,7 +203,13 @@ export class Interceptor {
         this.startTime = new Date().getTime();
         this.requestTimeout = options.requestTimeout ?? DEFAULT_TIMEOUT;
         this.titlePath = options.titlePath ?? [];
+        this.readBodies = options.responseBody !== false;
+        this.maxBodySize =
+            typeof options.responseBody === "number" ? options.responseBody : undefined;
+        this.routing = options.routing ?? "always";
         this._routeHandler = (route, request) => this.handleRoute(route, request);
+        this._onDemandRouteHandler = (route, request) => this.handleOnDemandRoute(route, request);
+        this._requestHandler = (request) => this.handleRequest(request);
         this._responseHandler = (response) => this.handleResponse(response);
         this._requestFailedHandler = (request) => this.handleRequestFailed(request);
     }
@@ -187,6 +227,19 @@ export class Interceptor {
         this.page.on("response", this._responseHandler);
         this.page.on("requestfailed", this._requestFailedHandler);
 
+        if (this.routing === "onDemand") {
+            this.page.on("request", this._requestHandler);
+
+            // mocks, throttles or delays registered before the start
+            if (this._mock.length || this._throttle.length || this._delay.length) {
+                this.addOnDemandRoute();
+            }
+
+            await this.routeReady();
+
+            return;
+        }
+
         await this.page.route("**/*", this._routeHandler);
     }
 
@@ -203,6 +256,14 @@ export class Interceptor {
 
         this.page.off("response", this._responseHandler);
         this.page.off("requestfailed", this._requestFailedHandler);
+
+        if (this.routing === "onDemand") {
+            this.page.off("request", this._requestHandler);
+
+            await this.removeOnDemandRoute();
+
+            return;
+        }
 
         try {
             await this.page.unroute("**/*", this._routeHandler);
@@ -228,7 +289,52 @@ export class Interceptor {
         this._itemByRequest.clear();
         this._metaByRequest.clear();
 
+        // no mock, throttle or delay is left, the requests do not need the route any more
+        await this.removeOnDemandRoute();
+
         await this.start();
+    }
+
+    /**
+     * Resolves when the route is registered and the next request goes through it. With
+     * `routing: "onDemand"` the route is registered with the first mock, throttle or delay; await
+     * this when the request can be sent right after the registration. With `routing: "always"` the
+     * route is registered by `start()`.
+     */
+    public async routeReady() {
+        await this._onDemandRoute;
+    }
+
+    private addOnDemandRoute() {
+        if (this.routing !== "onDemand" || !this._active || this._onDemandRoute) {
+            return;
+        }
+
+        const registration = this.page
+            .route("**/*", this._onDemandRouteHandler)
+            .then(() => undefined);
+
+        // the rejection (a closed page) is reported by `routeReady()`, it must not be unhandled
+        registration.catch(() => undefined);
+
+        this._onDemandRoute = registration;
+    }
+
+    private async removeOnDemandRoute() {
+        const registration = this._onDemandRoute;
+
+        if (!registration) {
+            return;
+        }
+
+        this._onDemandRoute = undefined;
+
+        try {
+            await registration;
+            await this.page.unroute("**/*", this._onDemandRouteHandler);
+        } catch {
+            // the page/context may already be closed
+        }
     }
 
     /**
@@ -248,36 +354,17 @@ export class Interceptor {
         }
     }
 
-    private async handleRoute(route: Route, request: PlaywrightRequest) {
-        const resourceType = RESOURCE_TYPE_MAP[request.resourceType()];
-
-        // ignore everything that is not fetch or xhr
-        if (resourceType === undefined) {
-            try {
-                await route.continue();
-            } catch {
-                // the page/context may be closing
-            }
-
-            return;
-        }
-
-        const _headerProcessStart = performance.now();
-
+    private createItem(request: PlaywrightRequest, resourceType: IResourceType) {
         const url = new URL(request.url());
-        const method = request.method();
-        const headers = request.headers() as IHeaders;
-        const body = normalizeRequestBody(request);
         const crossDomain = this.isCrossDomain(url);
         const ignoreItem = this._options.ignoreCrossDomain && crossDomain;
-        const query = Object.fromEntries(url.searchParams);
         const runtime = new Date().getTime() - this.startTime;
 
         const requestData: IRequest = {
-            body,
-            headers: deepCopy(headers),
-            method,
-            query: deepCopy(query)
+            body: normalizeRequestBody(request),
+            headers: deepCopy(request.headers() as IHeaders),
+            method: request.method(),
+            query: deepCopy(Object.fromEntries(url.searchParams))
         };
 
         const item: CallStack = {
@@ -295,6 +382,45 @@ export class Interceptor {
         this._callStack.push(item);
         this._itemByRequest.set(request, item);
 
+        return item;
+    }
+
+    /**
+     * `routing: "onDemand"` - log a request when the page sends it (the `request` event)
+     */
+    private handleRequest(request: PlaywrightRequest) {
+        const resourceType = RESOURCE_TYPE_MAP[request.resourceType()];
+
+        // ignore everything that is not fetch or xhr
+        if (resourceType === undefined) {
+            return;
+        }
+
+        const _headerProcessStart = performance.now();
+        const item = this.createItem(request, resourceType);
+
+        item._headerProcessDuration = performance.now() - _headerProcessStart;
+
+        this._metaByRequest.set(request, { durationStart: performance.now(), isMock: false });
+    }
+
+    private async handleRoute(route: Route, request: PlaywrightRequest) {
+        const resourceType = RESOURCE_TYPE_MAP[request.resourceType()];
+
+        // ignore everything that is not fetch or xhr
+        if (resourceType === undefined) {
+            try {
+                await route.continue();
+            } catch {
+                // the page/context may be closing
+            }
+
+            return;
+        }
+
+        const _headerProcessStart = performance.now();
+        const item = this.createItem(request, resourceType);
+
         /**
          * When mocking the response, the priority is:
          * - mock
@@ -308,8 +434,6 @@ export class Interceptor {
         item.requestDelay = requestDelay;
         item._headerProcessDuration = performance.now() - _headerProcessStart;
 
-        const hasResponseBodyMock = !(!mock?.body && !mock?.generateBody);
-
         const meta: RequestMeta = {
             durationStart: performance.now(),
             isMock: Boolean(mock),
@@ -319,7 +443,76 @@ export class Interceptor {
 
         this._metaByRequest.set(request, meta);
 
-        const requestInit: IRequestInit = { body, headers, method, url };
+        await this.applyRoute(route, item, meta, {
+            mock,
+            requestDelay,
+            throttleDelay: throttle.delay
+        });
+    }
+
+    /**
+     * `routing: "onDemand"` - the route registered with the first mock, throttle or delay. The
+     * request was logged by its `request` event already; a request without a mock, throttle or
+     * delay goes on to the other route handlers of the page.
+     */
+    private async handleOnDemandRoute(route: Route, request: PlaywrightRequest) {
+        const item = this._itemByRequest.get(request);
+        const meta = this._metaByRequest.get(request);
+
+        if (!item || !meta) {
+            try {
+                await route.fallback();
+            } catch {
+                // the page/context may be closing
+            }
+
+            return;
+        }
+
+        const throttle = this.getThrottle(item);
+        const mock = this.getMock(item) ?? throttle.mockResponse;
+        const requestDelay = this.getDelay(item);
+
+        item.delay = throttle.delay;
+        item.requestDelay = requestDelay;
+        meta.isMock = Boolean(mock);
+        meta.statusText = mock?.statusText;
+        meta.throttleDelay = throttle.delay;
+
+        await this.applyRoute(
+            route,
+            item,
+            meta,
+            { mock, requestDelay, throttleDelay: throttle.delay },
+            "fallback"
+        );
+    }
+
+    /**
+     * Apply a mock, throttle or delay to a routed request
+     *
+     * @param passthrough How a request without a mock or throttle goes on: `continue` sends it to the
+     *  network, `fallback` to the next route handler of the page
+     */
+    private async applyRoute(
+        route: Route,
+        item: CallStack,
+        meta: RequestMeta,
+        {
+            mock,
+            requestDelay,
+            throttleDelay
+        }: { mock?: IMockResponse; requestDelay?: number; throttleDelay?: number },
+        passthrough: "continue" | "fallback" = "continue"
+    ) {
+        const requestData = item.request;
+        const hasResponseBodyMock = !(!mock?.body && !mock?.generateBody);
+        const requestInit: IRequestInit = {
+            body: requestData.body,
+            headers: requestData.headers,
+            method: requestData.method,
+            url: item.url
+        };
 
         try {
             // delay the request before it is sent
@@ -333,8 +526,8 @@ export class Interceptor {
             if (mock && hasResponseBodyMock && !mock.allowHitTheNetwork) {
                 const built = this.buildMockResponse(mock, requestData);
 
-                if (throttle.delay) {
-                    await sleep(throttle.delay);
+                if (throttleDelay) {
+                    await sleep(throttleDelay);
                 }
 
                 await route.fulfill({
@@ -347,7 +540,7 @@ export class Interceptor {
             }
 
             // mock (override) or throttle - hit the network but buffer and rebuild the response
-            if (mock || throttle.delay) {
+            if (mock || throttleDelay) {
                 const response = await route.fetch();
                 const originalBody = await response.text();
 
@@ -368,8 +561,8 @@ export class Interceptor {
                     status = mock.statusCode ?? status;
                 }
 
-                if (throttle.delay) {
-                    await sleep(throttle.delay);
+                if (throttleDelay) {
+                    await sleep(throttleDelay);
                 }
 
                 await route.fulfill({
@@ -385,7 +578,11 @@ export class Interceptor {
 
             // passthrough - the browser receives the response directly (no re-buffering), which is
             // essential for large responses. The response is captured via the `response` event.
-            await route.continue();
+            if (passthrough === "fallback") {
+                await route.fallback();
+            } else {
+                await route.continue();
+            }
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             const isClosedError =
@@ -422,18 +619,13 @@ export class Interceptor {
         let body: string;
 
         try {
-            // Read the body, but never block indefinitely: when the page does not consume a large
-            // response body (e.g. the "big data" case), reading it from Node can deadlock on HTTP
-            // flow control. In that case we give up on the body but still mark the request as done.
-            body = await Promise.race([response.text(), sleep(BODY_READ_TIMEOUT).then(() => "")]);
+            body = await this.readResponseBody(response);
         } catch {
             body = "";
         }
 
-        const now = performance.now();
-
         if (meta) {
-            item.duration = now - meta.durationStart - (meta.throttleDelay ?? 0);
+            item.duration = this.getDuration(request, item, meta);
         }
 
         item.response = {
@@ -450,6 +642,66 @@ export class Interceptor {
 
         this._itemByRequest.delete(request);
         this._metaByRequest.delete(request);
+    }
+
+    /**
+     * The duration of a request until its body was read, without its delay and throttle.
+     *
+     * With `routing: "always"` the request waits for the route handler, which takes the start. With
+     * `routing: "onDemand"` the `request` event reaches Node after the browser sent the request, so
+     * the start is the time the browser started it (`request.timing().startTime`, set when the
+     * response arrives).
+     */
+    private getDuration(request: PlaywrightRequest, item: CallStack, meta: RequestMeta) {
+        const browserStart = this.routing === "onDemand" ? request.timing().startTime : 0;
+
+        if (browserStart > 0) {
+            return Date.now() - browserStart - (item.requestDelay ?? 0) - (meta.throttleDelay ?? 0);
+        }
+
+        return performance.now() - meta.durationStart - (meta.throttleDelay ?? 0);
+    }
+
+    /**
+     * Read the body of a response for the call stack (the `responseBody` option). It resolves when
+     * the whole response was received, which marks the request as done.
+     *
+     * It never blocks indefinitely: when the page does not consume a large response body (e.g. the
+     * "big data" case), reading it from Node can deadlock on HTTP flow control. In that case it gives
+     * up on the body after `BODY_READ_TIMEOUT` and the request is done anyway.
+     */
+    private async readResponseBody(response: PlaywrightResponse) {
+        if (!this.readBodies) {
+            await Promise.race([response.finished(), sleep(BODY_READ_TIMEOUT)]);
+
+            return "";
+        }
+
+        if (this.maxBodySize === undefined) {
+            return Promise.race([response.text(), sleep(BODY_READ_TIMEOUT).then(() => "")]);
+        }
+
+        // the declared size of a compressed body is its encoded size, the decoded body is not smaller
+        const declaredSize = Number(response.headers()["content-length"]);
+
+        if (Number.isFinite(declaredSize) && declaredSize > this.maxBodySize) {
+            await Promise.race([response.finished(), sleep(BODY_READ_TIMEOUT)]);
+
+            return bodyNotStored(declaredSize);
+        }
+
+        const buffer = await Promise.race([
+            response.body(),
+            sleep(BODY_READ_TIMEOUT).then(() => undefined)
+        ]);
+
+        if (buffer === undefined) {
+            return "";
+        }
+
+        return buffer.length > this.maxBodySize
+            ? bodyNotStored(buffer.length)
+            : buffer.toString("utf8");
     }
 
     private handleRequestFailed(request: PlaywrightRequest) {
@@ -715,6 +967,7 @@ export class Interceptor {
         const delayEntry = { delay, id: ++this._delayId, options, routeMatcher };
 
         this._delay.push(delayEntry);
+        this.addOnDemandRoute();
 
         return delayEntry.id;
     }
@@ -737,6 +990,7 @@ export class Interceptor {
         const mockEntry = { id: ++this._mockId, mock, options, routeMatcher };
 
         this._mock.push(mockEntry);
+        this.addOnDemandRoute();
 
         return mockEntry.id;
     }
@@ -840,6 +1094,7 @@ export class Interceptor {
         const throttleEntry = { delay, id: ++this._throttleId, options, routeMatcher };
 
         this._throttle.push(throttleEntry);
+        this.addOnDemandRoute();
 
         return throttleEntry.id;
     }

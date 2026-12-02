@@ -15,9 +15,21 @@ const defaultOptions: Required<WatchTheConsoleOptions> = {
 
 export interface WatchTheConsoleConstructorOptions {
     /**
+     * How the arguments of a console message are stored:
+     * - `true` (default): every argument is read with `JSHandle.jsonValue()` (a call to the browser
+     *   for each argument), an object is stored as an object
+     * - `false`: the text of the message from Playwright is stored as the only argument (no call to
+     *   the browser, an object is a short preview such as `{a: 1, b: Array(2)}`)
+     */
+    serializeArgs?: boolean;
+    /**
      * The test title path (describe blocks + the test name). Used to auto-generate log file names.
      */
     titlePath?: string[];
+    /**
+     * Record only these types (`ConsoleLogType.Error` = the uncaught JavaScript errors), default all
+     */
+    types?: ConsoleLogType[];
 }
 
 /**
@@ -32,16 +44,25 @@ const CONSOLE_TYPE_MAP: Record<string, ConsoleLogType | undefined> = {
     warning: ConsoleLogType.ConsoleWarn
 };
 
+/**
+ * The text of `toLocaleTimeString("en-GB", { day, month, year })` (`dd/MM/yyyy, hh:mm:ss`) from one
+ * formatter: `toLocaleTimeString` with options creates a new formatter on every call.
+ */
+const timeFormat = new Intl.DateTimeFormat("en-GB", {
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    month: "numeric",
+    second: "numeric",
+    year: "numeric"
+});
+
 const getCurrentTime = (): [number, string] => {
     const currentTime = new Date();
 
     return [
         currentTime.getTime(),
-        `${currentTime.toLocaleTimeString("en-GB", {
-            day: "numeric",
-            month: "numeric",
-            year: "numeric"
-        })}.${currentTime.getMilliseconds()}`
+        `${timeFormat.format(currentTime)}.${currentTime.getMilliseconds()}`
     ];
 };
 
@@ -59,14 +80,18 @@ export class WatchTheConsole {
     private _processing: Promise<void> = Promise.resolve();
 
     private readonly page: Page;
+    private readonly serializeArgs: boolean;
     private titlePath: string[];
+    private readonly types: ConsoleLogType[] | undefined;
 
     private readonly _consoleHandler: (msg: ConsoleMessage) => void;
     private readonly _pageErrorHandler: (error: Error) => void;
 
     constructor(page: Page, options: WatchTheConsoleConstructorOptions = {}) {
         this.page = page;
+        this.serializeArgs = options.serializeArgs ?? true;
         this.titlePath = options.titlePath ?? [];
+        this.types = options.types;
         this._consoleHandler = (msg) => this.handleConsole(msg);
         this._pageErrorHandler = (error) => this.handlePageError(error);
     }
@@ -163,7 +188,19 @@ export class WatchTheConsole {
         const type = CONSOLE_TYPE_MAP[msg.type()];
 
         // ignore console types we do not track (debug, trace, table, ...)
-        if (type === undefined) {
+        if (type === undefined || !this.isRecorded(type)) {
+            return;
+        }
+
+        if (!this.serializeArgs) {
+            const [dateTime, currentTime] = getCurrentTime();
+            const args = [msg.text()];
+
+            // through the queue, so the entry keeps its order among the serialized ones
+            this._processing = this._processing.then(() => {
+                this._records.push({ args, currentTime, dateTime, type });
+            });
+
             return;
         }
 
@@ -200,6 +237,10 @@ export class WatchTheConsole {
     }
 
     private handlePageError(error: Error) {
+        if (!this.isRecorded(ConsoleLogType.Error)) {
+            return;
+        }
+
         const [dateTime, currentTime] = getCurrentTime();
 
         this._processing = this._processing.then(() => {
@@ -210,6 +251,10 @@ export class WatchTheConsole {
                 type: ConsoleLogType.Error
             });
         });
+    }
+
+    private isRecorded(type: ConsoleLogType) {
+        return !this.types || this.types.includes(type);
     }
 
     /**
